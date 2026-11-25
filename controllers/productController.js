@@ -54,7 +54,8 @@ exports.createProduct = async (req, res) => {
       });
     }
 
-    // ✅ معالجة الألوان وتعيين روابط الصور والباركود
+    // Process colors, assign valid images and strictly unique barcodes
+    const seenBarcodesInCreation = new Set();
     const processedColors = await Promise.all(
       colors.map(async (color) => {
         const validImages = Array.isArray(color.images)
@@ -63,19 +64,41 @@ exports.createProduct = async (req, res) => {
             )
           : [];
         const processedSizes = await Promise.all(
-          (color.sizes || []).map(async (size) => ({
-            ...size,
-            size: String(size.size).trim().toUpperCase(),
-            quantity: typeof size.quantity === "number" ? size.quantity : Number(size.quantity) || 0,
-            barcode: size.barcode?.trim() || (await generateUniqueBarcode()),
-          }))
+          (color.sizes || []).map(async (size) => {
+            let barcode = size.barcode ? String(size.barcode).trim() : null;
+
+            // If barcode is missing, already seen in this product payload, or exists elsewhere in DB
+            if (!barcode || seenBarcodesInCreation.has(barcode)) {
+              barcode = await generateUniqueBarcode();
+            } else {
+              const existing = await Product.findOne({
+                "colors.sizes.barcode": barcode,
+              })
+                .select("_id")
+                .lean();
+              if (existing) {
+                barcode = await generateUniqueBarcode();
+              }
+            }
+            seenBarcodesInCreation.add(barcode);
+
+            return {
+              ...size,
+              size: String(size.size).trim().toUpperCase(),
+              quantity:
+                typeof size.quantity === "number"
+                  ? size.quantity
+                  : Number(size.quantity) || 0,
+              barcode,
+            };
+          }),
         );
         return {
           ...color,
           images: validImages,
           sizes: processedSizes,
         };
-      })
+      }),
     );
 
     const product = new Product({
@@ -739,6 +762,7 @@ exports.updateProduct = async (req, res) => {
     console.log("New Name from body:", name);
 
     // ==================== PROCESS COLORS & IMAGES ====================
+    const seenBarcodesInUpdate = new Set();
     const processedColors = await Promise.all(
       colors.map(async (color) => {
         const existingColor = product.colors.find(
@@ -753,38 +777,36 @@ exports.updateProduct = async (req, res) => {
 
         const processedSizes = await Promise.all(
           (color.sizes || []).map(async (size) => {
-            // 1. Maintain barcode if provided from frontend
             let barcode = size.barcode ? String(size.barcode).trim() : null;
 
-            // 2. If not provided, search for existing size in existingColor or across product
-            if (!barcode) {
-              let existingSize = existingColor?.sizes?.find(
+            // Search ONLY in existingColor for the exact same size to keep its original barcode
+            if (!barcode && existingColor) {
+              const existingSize = existingColor.sizes?.find(
                 (s) =>
                   s.size.trim().toLowerCase() ===
                   String(size.size).trim().toLowerCase(),
               );
-              if (!existingSize) {
-                for (const c of product.colors) {
-                  const found = c.sizes?.find(
-                    (s) =>
-                      s.size.trim().toLowerCase() ===
-                      String(size.size).trim().toLowerCase(),
-                  );
-                  if (found) {
-                    existingSize = found;
-                    break;
-                  }
-                }
-              }
               if (existingSize?.barcode) {
                 barcode = existingSize.barcode;
               }
             }
 
-            // 3. Only generate a new barcode if this size genuinely has no barcode
-            if (!barcode) {
+            // Ensure barcode is strictly unique and not duplicated within this product or across the database
+            if (!barcode || seenBarcodesInUpdate.has(barcode)) {
               barcode = await generateUniqueBarcode();
+            } else {
+              // Check if barcode belongs to another product
+              const conflict = await Product.findOne({
+                _id: { $ne: product._id },
+                "colors.sizes.barcode": barcode,
+              })
+                .select("_id")
+                .lean();
+              if (conflict) {
+                barcode = await generateUniqueBarcode();
+              }
             }
+            seenBarcodesInUpdate.add(barcode);
 
             return {
               ...size,

@@ -82,6 +82,28 @@ const ProductSchema = new mongoose.Schema(
   },
 );
 
+ProductSchema.pre("validate", function (next) {
+  if (this.colors && Array.isArray(this.colors)) {
+    const seen = new Set();
+    for (const color of this.colors) {
+      if (color.sizes && Array.isArray(color.sizes)) {
+        for (const size of color.sizes) {
+          if (size.barcode) {
+            const b = String(size.barcode).trim();
+            if (seen.has(b)) {
+              return next(
+                new Error(`تكرار في الباركود (${b}) داخل نفس المنتج غير مسموح به`)
+              );
+            }
+            seen.add(b);
+          }
+        }
+      }
+    }
+  }
+  next();
+});
+
 ProductSchema.index({ name: "text", description: "text" });
 ProductSchema.index({ "colors.sizes.barcode": 1 });
 ProductSchema.index({ "colors.color": 1 });
