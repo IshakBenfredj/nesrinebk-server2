@@ -9,6 +9,13 @@ router.get("/", protect, productController.getProducts);
 
 router.get("/by-barcode/:barcode", protect, productController.getProductByBarcode);
 
+router.get(
+  "/barcode-transactions/:barcode",
+  protect,
+  authorizeRoles("admin"),
+  productController.getBarcodeTransactions
+);
+
 router.get("/:id", protect, productController.getProductById);
 
 router.put("/:id", protect, authorizeRoles('admin', 'inventory_manager'), productController.updateProduct);

@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Product = require("../models/Product");
 const Category = require("../models/Category");
 const Order = require("../models/Order");
+const Sale = require("../models/Sale");
 const StockHistory = require("../models/StockHistory");
 const ProductHistory = require("../models/ProductHistory");
 
@@ -1294,6 +1295,957 @@ exports.getProductByBarcode = async (req, res) => {
     res
       .status(500)
       .json({ success: false, message: "حدث خطأ أثناء فحص الباركود" });
+  }
+};
+
+// Helper: reconstruct original items before any exchanges on a Sale or Order
+function reconstructInitialItems(currentItems, exchanges) {
+  const initial = (currentItems || []).map((it) => ({ ...it }));
+  const sortedExchanges = [...(exchanges || [])].sort(
+    (a, b) => new Date(a.exchangedAt || 0) - new Date(b.exchangedAt || 0)
+  );
+
+  for (let i = sortedExchanges.length - 1; i >= 0; i--) {
+    const ex = sortedExchanges[i];
+    if (!ex || !ex.originalItem) continue;
+    const withBc = String(ex.exchangedWith?.barcode || "").trim();
+    const idx = initial.findIndex(
+      (it) => String(it.barcode || "").trim() === withBc
+    );
+    if (idx !== -1) {
+      initial[idx] = { ...ex.originalItem };
+    } else {
+      initial.push({ ...ex.originalItem });
+    }
+  }
+
+  return { initialItems: initial, sortedExchanges };
+}
+
+// GET /api/products/barcode-transactions/:barcode
+exports.getBarcodeTransactions = async (req, res) => {
+  try {
+    const { barcode } = req.params;
+    const { from, to, scope = "barcode" } = req.query;
+
+    if (!barcode || !String(barcode).trim()) {
+      return res
+        .status(400)
+        .json({ success: false, message: "يرجى إدخال الباركود" });
+    }
+
+    const trimmedBarcode = String(barcode).trim();
+    const queryScope = scope === "product" ? "product" : "barcode";
+
+    // Parse optional date range using Algeria local timezone (+01:00)
+    let fromDate = null;
+    let toDate = null;
+
+    if (from && String(from).trim()) {
+      const fromStr = String(from).trim();
+      fromDate = /^\d{4}-\d{2}-\d{2}$/.test(fromStr)
+        ? new Date(`${fromStr}T00:00:00.000+01:00`)
+        : new Date(fromStr);
+      if (isNaN(fromDate.getTime())) {
+        return res
+          .status(400)
+          .json({ success: false, message: "صيغة تاريخ البداية غير صالحة" });
+      }
+    }
+
+    if (to && String(to).trim()) {
+      const toStr = String(to).trim();
+      toDate = /^\d{4}-\d{2}-\d{2}$/.test(toStr)
+        ? new Date(`${toStr}T23:59:59.999+01:00`)
+        : new Date(toStr);
+      if (isNaN(toDate.getTime())) {
+        return res
+          .status(400)
+          .json({ success: false, message: "صيغة تاريخ النهاية غير صالحة" });
+      }
+    }
+
+    if (fromDate && toDate && fromDate > toDate) {
+      return res.status(400).json({
+        success: false,
+        message: "تاريخ البداية لا يمكن أن يكون بعد تاريخ النهاية",
+      });
+    }
+
+    const isWithinRange = (dateVal) => {
+      if (!dateVal) return !fromDate && !toDate;
+      const d = new Date(dateVal);
+      if (isNaN(d.getTime())) return false;
+      if (fromDate && d < fromDate) return false;
+      if (toDate && d > toDate) return false;
+      return true;
+    };
+
+    const normColor = (c) => String(c || "").trim().toLowerCase();
+    const normSize = (s) => String(s || "").trim().toUpperCase();
+    const normBc = (b) => String(b || "").trim();
+
+    // 1. Find all products containing this barcode (also checks uniqueness)
+    const matchedProducts = await Product.find({
+      "colors.sizes.barcode": trimmedBarcode,
+    })
+      .populate("category", "name")
+      .lean();
+
+    if (!matchedProducts || matchedProducts.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: `لم يتم العثور على أي منتج يحمل الباركود: ${trimmedBarcode}`,
+      });
+    }
+
+    // Collect all occurrences of this barcode across the DB
+    const duplicateOccurrences = [];
+    for (const p of matchedProducts) {
+      for (const c of p.colors || []) {
+        for (const s of c.sizes || []) {
+          if (normBc(s.barcode) === trimmedBarcode) {
+            duplicateOccurrences.push({
+              productId: String(p._id),
+              productName: p.name,
+              color: c.color,
+              size: s.size,
+              quantity: s.quantity,
+              barcode: s.barcode,
+            });
+          }
+        }
+      }
+    }
+
+    const product = matchedProducts[0];
+    const productIdStr = String(product._id);
+
+    let matchedColor = null;
+    let matchedSize = null;
+    const allProductBarcodes = [];
+    let totalProductStock = 0;
+
+    for (const c of product.colors || []) {
+      for (const s of c.sizes || []) {
+        totalProductStock += Number(s.quantity) || 0;
+        if (s.barcode) allProductBarcodes.push(normBc(s.barcode));
+        if (!matchedSize && normBc(s.barcode) === trimmedBarcode) {
+          matchedColor = c;
+          matchedSize = s;
+        }
+      }
+    }
+
+    if (!matchedColor || !matchedSize) {
+      return res.status(404).json({
+        success: false,
+        message: "تعذر تحديد اللون أو المقاس المرتبط بهذا الباركود",
+      });
+    }
+
+    const targetColorNorm = normColor(matchedColor.color);
+    const targetSizeNorm = normSize(matchedSize.size);
+    const productBarcodeSet = new Set(allProductBarcodes);
+
+    const matchesScopeItem = (item) => {
+      if (!item) return false;
+      const itemBc = normBc(item.barcode);
+      const itemProdId = String(item.product || "");
+      if (queryScope === "product") {
+        return itemProdId === productIdStr || productBarcodeSet.has(itemBc);
+      }
+      if (itemBc === trimmedBarcode) return true;
+      return (
+        itemProdId === productIdStr &&
+        normColor(item.color) === targetColorNorm &&
+        normSize(item.size) === targetSizeNorm
+      );
+    };
+
+    const matchesScopeHistory = (color, size, detailsBarcode) => {
+      if (queryScope === "product") return true;
+      if (detailsBarcode && normBc(detailsBarcode) === trimmedBarcode) {
+        return true;
+      }
+      return (
+        normColor(color) === targetColorNorm &&
+        normSize(size) === targetSizeNorm
+      );
+    };
+
+    // Build Mongo date filter for fast DB queries
+    const dateCond = {};
+    if (fromDate) dateCond.$gte = fromDate;
+    if (toDate) dateCond.$lte = toDate;
+    const hasDateFilter = Boolean(fromDate || toDate);
+
+    // 2. Fetch all relevant collections in parallel
+    const [
+      stockHistories,
+      productHistories,
+      sales,
+      orders,
+      unconfirmedOrdersAll,
+      pendingPrepaidSalesAll,
+    ] = await Promise.all([
+      StockHistory.find({
+        productId: product._id,
+        ...(hasDateFilter ? { createdAt: dateCond } : {}),
+      })
+        .populate("worker", "name")
+        .sort({ createdAt: 1 })
+        .lean(),
+
+      ProductHistory.find({
+        $or: [
+          { productId: product._id },
+          { "details.barcode": { $in: allProductBarcodes } },
+        ],
+        ...(hasDateFilter ? { createdAt: dateCond } : {}),
+      })
+        .populate("worker", "name")
+        .sort({ createdAt: 1 })
+        .lean(),
+
+      Sale.find({
+        $and: [
+          {
+            $or: [
+              { "items.product": product._id },
+              { "items.barcode": { $in: allProductBarcodes } },
+              { "exchanges.originalItem.product": product._id },
+              { "exchanges.originalItem.barcode": { $in: allProductBarcodes } },
+              { "exchanges.exchangedWith.product": product._id },
+              { "exchanges.exchangedWith.barcode": { $in: allProductBarcodes } },
+            ],
+          },
+          ...(hasDateFilter
+            ? [
+                {
+                  $or: [
+                    { createdAt: dateCond },
+                    { exchangedAt: dateCond },
+                    { finalPaymentAt: dateCond },
+                    { "exchanges.exchangedAt": dateCond },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      })
+        .populate("cashier", "name")
+        .populate("exchangeCashier", "name")
+        .populate("finalCashier", "name")
+        .sort({ createdAt: 1 })
+        .lean(),
+
+      Order.find({
+        $and: [
+          {
+            $or: [
+              { "items.product": product._id },
+              { "items.barcode": { $in: allProductBarcodes } },
+              { "exchanges.originalItem.product": product._id },
+              { "exchanges.originalItem.barcode": { $in: allProductBarcodes } },
+              { "exchanges.exchangedWith.product": product._id },
+              { "exchanges.exchangedWith.barcode": { $in: allProductBarcodes } },
+            ],
+          },
+          ...(hasDateFilter
+            ? [
+                {
+                  $or: [
+                    { createdAt: dateCond },
+                    { statusUpdatedAt: dateCond },
+                    { exchangedAt: dateCond },
+                    { "exchanges.exchangedAt": dateCond },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      })
+        .populate("createdBy", "name")
+        .populate("exchangeCashier", "name")
+        .sort({ createdAt: 1 })
+        .lean(),
+
+      // Always fetch ALL current unconfirmed orders for this product to compute exact reserved stock
+      Order.find({
+        status: "غير مؤكدة",
+        $or: [
+          { "items.product": product._id },
+          { "items.barcode": { $in: allProductBarcodes } },
+        ],
+      })
+        .populate("createdBy", "name")
+        .sort({ createdAt: -1 })
+        .lean(),
+
+      // Always fetch ALL pending prepaid sales for this product (already deducted from stock!)
+      Sale.find({
+        isPrePaid: true,
+        $or: [{ finalPaymentAt: null }, { finalPaymentAt: { $exists: false } }],
+        $and: [
+          {
+            $or: [
+              { "items.product": product._id },
+              { "items.barcode": { $in: allProductBarcodes } },
+            ],
+          },
+        ],
+      })
+        .populate("cashier", "name")
+        .sort({ createdAt: -1 })
+        .lean(),
+    ]);
+
+    // Build per-barcode reserved & pending-prepaid maps across all variants of this product
+    const reservedByBarcode = new Map();
+    const unconfirmedOrdersDiagnostic = [];
+    for (const o of unconfirmedOrdersAll) {
+      let matchedQtyInOrder = 0;
+      const matchedOrderItems = [];
+      for (const it of o.items || []) {
+        const bc = normBc(it.barcode);
+        if (productBarcodeSet.has(bc) || String(it.product) === productIdStr) {
+          reservedByBarcode.set(bc, (reservedByBarcode.get(bc) || 0) + (Number(it.quantity) || 0));
+        }
+        if (matchesScopeItem(it)) {
+          matchedQtyInOrder += Number(it.quantity) || 0;
+          matchedOrderItems.push({
+            barcode: it.barcode,
+            color: it.color,
+            size: it.size,
+            quantity: it.quantity,
+          });
+        }
+      }
+      if (matchedQtyInOrder > 0) {
+        unconfirmedOrdersDiagnostic.push({
+          _id: String(o._id),
+          orderNumber: o.orderNumber,
+          fullName: o.fullName,
+          phone: o.phone,
+          state: o.state,
+          source: o.source,
+          createdAt: o.createdAt,
+          createdBy: o.createdBy?.name || "غير معروف",
+          quantity: matchedQtyInOrder,
+          items: matchedOrderItems,
+        });
+      }
+    }
+
+    const pendingPrepaidByBarcode = new Map();
+    const pendingPrepaidDiagnostic = [];
+    for (const s of pendingPrepaidSalesAll) {
+      const prepaid = Number(s.prepaidAmount) || 0;
+      const total = Number(s.total) || 0;
+      if (prepaid >= total) continue; // already fully paid at creation
+
+      let matchedQtyInSale = 0;
+      const matchedSaleItems = [];
+      for (const it of s.items || []) {
+        const bc = normBc(it.barcode);
+        if (productBarcodeSet.has(bc) || String(it.product) === productIdStr) {
+          pendingPrepaidByBarcode.set(
+            bc,
+            (pendingPrepaidByBarcode.get(bc) || 0) + (Number(it.quantity) || 0)
+          );
+        }
+        if (matchesScopeItem(it)) {
+          matchedQtyInSale += Number(it.quantity) || 0;
+          matchedSaleItems.push({
+            barcode: it.barcode,
+            color: it.color,
+            size: it.size,
+            quantity: it.quantity,
+          });
+        }
+      }
+      if (matchedQtyInSale > 0) {
+        pendingPrepaidDiagnostic.push({
+          _id: String(s._id),
+          barcode: s.barcode,
+          createdAt: s.createdAt,
+          cashier: s.cashier?.name || "غير معروف",
+          total,
+          discountAmount: Number(s.discountAmount) || 0,
+          prepaidAmount: prepaid,
+          remainingAmount: Math.max(0, total - prepaid),
+          quantity: matchedQtyInSale,
+          items: matchedSaleItems,
+        });
+      }
+    }
+
+    // Build allVariants list for the product
+    const allVariants = [];
+    for (const c of product.colors || []) {
+      const firstImage = Array.isArray(c.images) && c.images.length > 0 ? c.images[0] : null;
+      for (const s of c.sizes || []) {
+        const bc = normBc(s.barcode);
+        const physicalQty = Number(s.quantity) || 0;
+        const reservedQty = reservedByBarcode.get(bc) || 0;
+        const pendingPrepaidQty = pendingPrepaidByBarcode.get(bc) || 0;
+        allVariants.push({
+          color: c.color,
+          size: s.size,
+          barcode: bc,
+          physicalQuantity: physicalQty,
+          reservedQuantity: reservedQty,
+          availableQuantity: Math.max(0, physicalQty - reservedQty),
+          pendingPrepaidQuantity: pendingPrepaidQty,
+          image: firstImage,
+          isSelected: bc === trimmedBarcode,
+        });
+      }
+    }
+
+    // 3. Build unified transaction timeline
+    const transactions = [];
+    const productCreatedTime = new Date(product.createdAt).getTime();
+
+    // 3A. StockHistory entries (initial stock + quick quantity updates)
+    for (const sh of stockHistories) {
+      if (!isWithinRange(sh.createdAt)) continue;
+      if (!matchesScopeHistory(sh.color, sh.size, null)) continue;
+
+      const isInitialCreation =
+        Math.abs(new Date(sh.createdAt).getTime() - productCreatedTime) < 5000;
+      const changeAmount = Number(sh.changeAmount) || 0;
+      const newQuantity = Number(sh.newQuantity) || 0;
+      const oldQuantity = newQuantity - changeAmount;
+
+      // Resolve current barcode for this color+size
+      const variantMatch = allVariants.find(
+        (v) =>
+          normColor(v.color) === normColor(sh.color) &&
+          normSize(v.size) === normSize(sh.size)
+      );
+
+      transactions.push({
+        id: `sh-${sh._id}`,
+        date: sh.createdAt,
+        category: "stock",
+        type: isInitialCreation ? "product_created" : "stock_manual",
+        typeLabel: isInitialCreation
+          ? "إنشاء المنتج (مخزون أولي)"
+          : "تعديل مخزون يدوي",
+        color: sh.color,
+        size: sh.size,
+        barcode: variantMatch?.barcode || trimmedBarcode,
+        quantityChange: changeAmount,
+        affectsStock: true,
+        workerName: sh.worker?.name || "غير معروف",
+        referenceCode: null,
+        referenceId: null,
+        link: null,
+        details: isInitialCreation
+          ? `إدخال أولي عند إنشاء المنتج (الكمية: ${newQuantity})`
+          : `تعديل مباشر للكمية من ${oldQuantity} إلى ${newQuantity}`,
+        meta: {
+          oldQuantity,
+          newQuantity,
+        },
+      });
+    }
+
+    // 3B. ProductHistory entries (edit product page modifications)
+    const relevantActions = new Set([
+      "stock_changed",
+      "size_added",
+      "size_removed",
+      "size_updated",
+      "color_added",
+      "color_removed",
+    ]);
+
+    for (const ph of productHistories) {
+      if (!isWithinRange(ph.createdAt)) continue;
+      if (!relevantActions.has(ph.action)) continue;
+
+      const d = ph.details || {};
+      const entryColor = ph.color || d.color || null;
+      const entrySize = ph.size || d.size || d.newSize || null;
+      const entryBarcode = d.barcode || null;
+
+      if (ph.action === "color_added" || ph.action === "color_removed") {
+        if (
+          queryScope === "barcode" &&
+          normColor(entryColor) !== targetColorNorm
+        ) {
+          continue;
+        }
+      } else if (!matchesScopeHistory(entryColor, entrySize, entryBarcode)) {
+        continue;
+      }
+
+      let quantityChange = 0;
+      let affectsStock = false;
+      let typeLabel = "تعديل المنتج";
+      let detailsText = "";
+
+      if (ph.action === "stock_changed") {
+        quantityChange = Number(d.changeAmount) || 0;
+        affectsStock = true;
+        typeLabel = "تعديل مخزون (تحديث المنتج)";
+        detailsText = `تعديل الكمية من ${d.oldQuantity ?? "?"} إلى ${d.newQuantity ?? "?"}`;
+        if (entryBarcode && normBc(entryBarcode) !== trimmedBarcode && queryScope === "barcode") {
+          detailsText += ` (باركود وقت التعديل: ${entryBarcode})`;
+        }
+      } else if (ph.action === "size_added") {
+        quantityChange = Number(d.quantity) || 0;
+        affectsStock = quantityChange !== 0;
+        typeLabel = "إضافة مقاس جديد";
+        detailsText = `تمت إضافة المقاس "${entrySize || ""}" بكمية أولية ${d.quantity ?? 0}`;
+      } else if (ph.action === "size_removed") {
+        quantityChange = -(Number(d.oldQuantity) || 0);
+        affectsStock = quantityChange !== 0;
+        typeLabel = "حذف مقاس";
+        detailsText = `تم حذف المقاس "${entrySize || ""}" (كانت كميته ${d.oldQuantity ?? 0})`;
+      } else if (ph.action === "size_updated") {
+        typeLabel = "تغيير اسم المقاس";
+        detailsText = `تغيير الاسم من "${d.oldSize || ""}" إلى "${d.newSize || ""}"`;
+      } else if (ph.action === "color_added") {
+        typeLabel = "إضافة لون للمنتج";
+        detailsText = `إضافة اللون (${d.sizesCount ?? 0} مقاسات)`;
+      } else if (ph.action === "color_removed") {
+        typeLabel = "حذف لون من المنتج";
+        detailsText = `حذف اللون (${d.sizesCount ?? 0} مقاسات)`;
+      }
+
+      const variantMatch = allVariants.find(
+        (v) =>
+          normColor(v.color) === normColor(entryColor) &&
+          normSize(v.size) === normSize(entrySize)
+      );
+
+      transactions.push({
+        id: `ph-${ph._id}`,
+        date: ph.createdAt,
+        category: "stock",
+        type: ph.action,
+        typeLabel,
+        color: entryColor,
+        size: entrySize,
+        barcode: entryBarcode || variantMatch?.barcode || null,
+        quantityChange,
+        affectsStock,
+        workerName: ph.worker?.name || "غير معروف",
+        referenceCode: null,
+        referenceId: null,
+        link: null,
+        details: detailsText,
+        meta: d,
+      });
+    }
+
+    // 3C. POS Sales & Sale Exchanges
+    for (const s of sales) {
+      const { initialItems, sortedExchanges } = reconstructInitialItems(
+        s.items,
+        s.exchanges
+      );
+
+      const prepaid = Number(s.prepaidAmount) || 0;
+      const total = Number(s.total) || 0;
+      const discount = Number(s.discountAmount) || 0;
+      const isPendingPrepaid =
+        !!s.isPrePaid && !s.finalPaymentAt && prepaid < total;
+
+      // Initial sale event at s.createdAt
+      if (isWithinRange(s.createdAt)) {
+        for (let idx = 0; idx < initialItems.length; idx++) {
+          const it = initialItems[idx];
+          if (!matchesScopeItem(it)) continue;
+
+          const qty = Number(it.quantity) || 1;
+          let type = "sale_pos";
+          let typeLabel = "بيع نقطة بيع (POS)";
+          let detailsParts = [`السعر: ${Number(it.price || 0).toLocaleString("en-US")} دج`];
+
+          if (discount > 0) {
+            detailsParts.push(`تخفيض الفاتورة: ${discount.toLocaleString("en-US")} دج`);
+          }
+
+          if (s.isPrePaid) {
+            if (isPendingPrepaid) {
+              type = "sale_prepaid_pending";
+              typeLabel = "بيع بعربون (غير مكتمل)";
+              detailsParts.push(
+                `عربون مدفوع: ${prepaid.toLocaleString("en-US")} دج — متبقي: ${Math.max(0, total - prepaid).toLocaleString("en-US")} دج`
+              );
+            } else {
+              type = "sale_prepaid_completed";
+              typeLabel = "بيع بعربون (مكتمل)";
+              detailsParts.push(`دفع مسبق مكتمل (${total.toLocaleString("en-US")} دج)`);
+            }
+          }
+
+          if (s.isExchanged) {
+            detailsParts.push("تم استبدال عنصر في هذه الفاتورة لاحقاً");
+          }
+
+          transactions.push({
+            id: `sale-${s._id}-item-${idx}`,
+            date: s.createdAt,
+            category: s.isPrePaid ? "prepaid" : "sale",
+            type,
+            typeLabel,
+            color: it.color,
+            size: it.size,
+            barcode: normBc(it.barcode),
+            quantityChange: -qty,
+            affectsStock: true,
+            workerName: s.cashier?.name || "غير معروف",
+            referenceCode: `#${s.barcode}`,
+            referenceId: String(s._id),
+            link: `/sales/${s._id}`,
+            details: detailsParts.join(" | "),
+            meta: {
+              saleBarcode: s.barcode,
+              price: it.price,
+              total,
+              discountAmount: discount,
+              isPrePaid: !!s.isPrePaid,
+              isPendingPrepaid,
+              prepaidAmount: prepaid,
+              finalPaymentAt: s.finalPaymentAt || null,
+              finalCashier: s.finalCashier?.name || null,
+              isExchanged: !!s.isExchanged,
+            },
+          });
+        }
+      }
+
+      // If a prepaid sale had its final payment completed within the selected date range
+      if (s.isPrePaid && s.finalPaymentAt && isWithinRange(s.finalPaymentAt)) {
+        for (let idx = 0; idx < (s.items || []).length; idx++) {
+          const it = s.items[idx];
+          if (!matchesScopeItem(it)) continue;
+          transactions.push({
+            id: `sale-finalpay-${s._id}-item-${idx}`,
+            date: s.finalPaymentAt,
+            category: "prepaid",
+            type: "sale_prepaid_final_payment",
+            typeLabel: "إتمام دفع فاتورة عربون",
+            color: it.color,
+            size: it.size,
+            barcode: normBc(it.barcode),
+            quantityChange: 0,
+            affectsStock: false,
+            workerName: s.finalCashier?.name || s.cashier?.name || "غير معروف",
+            referenceCode: `#${s.barcode}`,
+            referenceId: String(s._id),
+            link: `/sales/${s._id}`,
+            details: `تم استكمال دفع المبلغ المتبقي (القطعة خُصمت من المخزون مسبقاً عند تسجيل العربون)`,
+            meta: {
+              saleBarcode: s.barcode,
+              total,
+              prepaidAmount: prepaid,
+            },
+          });
+        }
+      }
+
+      // Sale Exchanges
+      for (let eIdx = 0; eIdx < sortedExchanges.length; eIdx++) {
+        const ex = sortedExchanges[eIdx];
+        const exDate = ex.exchangedAt || s.exchangedAt || s.updatedAt;
+        if (!isWithinRange(exDate)) continue;
+
+        const exWorker = s.exchangeCashier?.name || s.cashier?.name || "غير معروف";
+
+        if (matchesScopeItem(ex.originalItem)) {
+          const qty = Number(ex.originalItem.quantity) || 1;
+          transactions.push({
+            id: `sale-ex-in-${s._id}-${eIdx}`,
+            date: exDate,
+            category: "exchange",
+            type: "sale_exchange_return",
+            typeLabel: "استبدال فاتورة (إرجاع للمخزون)",
+            color: ex.originalItem.color,
+            size: ex.originalItem.size,
+            barcode: normBc(ex.originalItem.barcode),
+            quantityChange: +qty,
+            affectsStock: true,
+            workerName: exWorker,
+            referenceCode: `#${s.barcode}`,
+            referenceId: String(s._id),
+            link: `/sales/${s._id}`,
+            details: `تم إرجاع القطعة واستبدالها بالباركود ${ex.exchangedWith?.barcode || "-"} (${ex.exchangedWith?.size || ""})`,
+            meta: {
+              saleBarcode: s.barcode,
+              exchangedWithBarcode: ex.exchangedWith?.barcode,
+              priceDifference: ex.priceDifference,
+            },
+          });
+        }
+
+        if (matchesScopeItem(ex.exchangedWith)) {
+          const qty = Number(ex.exchangedWith.quantity) || 1;
+          transactions.push({
+            id: `sale-ex-out-${s._id}-${eIdx}`,
+            date: exDate,
+            category: "exchange",
+            type: "sale_exchange_out",
+            typeLabel: "استبدال فاتورة (خروج بديل)",
+            color: ex.exchangedWith.color,
+            size: ex.exchangedWith.size,
+            barcode: normBc(ex.exchangedWith.barcode),
+            quantityChange: -qty,
+            affectsStock: true,
+            workerName: exWorker,
+            referenceCode: `#${s.barcode}`,
+            referenceId: String(s._id),
+            link: `/sales/${s._id}`,
+            details: `تم سحب القطعة كبديل عن الباركود ${ex.originalItem?.barcode || "-"} (${ex.originalItem?.size || ""})`,
+            meta: {
+              saleBarcode: s.barcode,
+              originalBarcode: ex.originalItem?.barcode,
+              priceDifference: ex.priceDifference,
+            },
+          });
+        }
+      }
+    }
+
+    // 3D. Online Orders & Order Exchanges
+    for (const o of orders) {
+      const { initialItems, sortedExchanges } = reconstructInitialItems(
+        o.items,
+        o.exchanges
+      );
+
+      const orderInDateRange =
+        isWithinRange(o.createdAt) ||
+        (o.statusUpdatedAt && isWithinRange(o.statusUpdatedAt));
+
+      if (orderInDateRange) {
+        for (let idx = 0; idx < initialItems.length; idx++) {
+          const it = initialItems[idx];
+          if (!matchesScopeItem(it)) continue;
+
+          const qty = Number(it.quantity) || 1;
+          const isUnconfirmed = o.status === "غير مؤكدة";
+          const isReturned = o.status === "ارجاع";
+          const deductsStock = !isUnconfirmed && !isReturned;
+
+          let type = "order_active";
+          let typeLabel = `طلبية أونلاين (${o.status})`;
+          let quantityChange = -qty;
+
+          if (isUnconfirmed) {
+            type = "order_unconfirmed";
+            typeLabel = "طلبية غير مؤكدة (حجز فقط)";
+            quantityChange = 0;
+          } else if (isReturned) {
+            type = "order_returned";
+            typeLabel = "طلبية مرتجعة (أُعيدت للمخزون)";
+            quantityChange = 0;
+          }
+
+          const detailsParts = [
+            `الزبون: ${o.fullName}`,
+            `الولاية: ${o.state}`,
+            `المصدر: ${o.source || "أخرى"}`,
+            `الكمية بالطلبية: ${qty}`,
+          ];
+          if (o.handedToShipping) {
+            detailsParts.push("سُلمت للتوصيل");
+          }
+          if (isUnconfirmed) {
+            detailsParts.push("لا تخصم من المخزون الفعلي حتى التأكيد");
+          } else if (isReturned) {
+            detailsParts.push("تم إرجاع الكمية للمخزون بعد الإرجاع");
+          }
+
+          transactions.push({
+            id: `order-${o._id}-item-${idx}`,
+            date: o.createdAt,
+            category: "order",
+            type,
+            typeLabel,
+            color: it.color,
+            size: it.size,
+            barcode: normBc(it.barcode),
+            quantityChange,
+            affectsStock: deductsStock,
+            workerName: o.createdBy?.name || "غير معروف",
+            referenceCode: `طلبية #${o.orderNumber}`,
+            referenceId: String(o._id),
+            link: `/orders/edit/${o._id}`,
+            details: detailsParts.join(" | "),
+            meta: {
+              orderNumber: o.orderNumber,
+              status: o.status,
+              fullName: o.fullName,
+              phone: o.phone,
+              state: o.state,
+              source: o.source,
+              orderQuantity: qty,
+              handedToShipping: !!o.handedToShipping,
+              isPaid: !!o.isPaid,
+              statusUpdatedAt: o.statusUpdatedAt || null,
+            },
+          });
+        }
+      }
+
+      // Order Exchanges
+      for (let eIdx = 0; eIdx < sortedExchanges.length; eIdx++) {
+        const ex = sortedExchanges[eIdx];
+        const exDate = ex.exchangedAt || o.exchangedAt || o.updatedAt;
+        if (!isWithinRange(exDate)) continue;
+
+        const exWorker = o.exchangeCashier?.name || o.createdBy?.name || "غير معروف";
+
+        if (matchesScopeItem(ex.originalItem)) {
+          const qty = Number(ex.originalItem.quantity) || 1;
+          transactions.push({
+            id: `order-ex-in-${o._id}-${eIdx}`,
+            date: exDate,
+            category: "exchange",
+            type: "order_exchange_return",
+            typeLabel: "استبدال طلبية (إرجاع للمخزون)",
+            color: ex.originalItem.color,
+            size: ex.originalItem.size,
+            barcode: normBc(ex.originalItem.barcode),
+            quantityChange: +qty,
+            affectsStock: true,
+            workerName: exWorker,
+            referenceCode: `طلبية #${o.orderNumber}`,
+            referenceId: String(o._id),
+            link: `/orders/edit/${o._id}`,
+            details: `إرجاع قطعة من طلبية الزبون ${o.fullName} واستبدالها بالباركود ${ex.exchangedWith?.barcode || "-"}`,
+            meta: {
+              orderNumber: o.orderNumber,
+              exchangedWithBarcode: ex.exchangedWith?.barcode,
+            },
+          });
+        }
+
+        if (matchesScopeItem(ex.exchangedWith)) {
+          const qty = Number(ex.exchangedWith.quantity) || 1;
+          transactions.push({
+            id: `order-ex-out-${o._id}-${eIdx}`,
+            date: exDate,
+            category: "exchange",
+            type: "order_exchange_out",
+            typeLabel: "استبدال طلبية (خروج بديل)",
+            color: ex.exchangedWith.color,
+            size: ex.exchangedWith.size,
+            barcode: normBc(ex.exchangedWith.barcode),
+            quantityChange: -qty,
+            affectsStock: true,
+            workerName: exWorker,
+            referenceCode: `طلبية #${o.orderNumber}`,
+            referenceId: String(o._id),
+            link: `/orders/edit/${o._id}`,
+            details: `سحب بديل لطلبية الزبون ${o.fullName} بدلاً من الباركود ${ex.originalItem?.barcode || "-"}`,
+            meta: {
+              orderNumber: o.orderNumber,
+              originalBarcode: ex.originalItem?.barcode,
+            },
+          });
+        }
+      }
+    }
+
+    // Sort chronologically ascending (oldest first)
+    transactions.sort((a, b) => new Date(a.date) - new Date(b.date));
+
+    // 4. Calculate summary statistics for the selected date range
+    let totalAdded = 0;
+    let totalDeducted = 0;
+    let salesCount = 0;
+    let prepaidCount = 0;
+    let ordersCount = 0;
+    let manualEditsCount = 0;
+    let exchangesCount = 0;
+
+    for (const tx of transactions) {
+      if (tx.affectsStock) {
+        if (tx.quantityChange > 0) totalAdded += tx.quantityChange;
+        if (tx.quantityChange < 0) totalDeducted += Math.abs(tx.quantityChange);
+      }
+      if (tx.category === "sale") salesCount++;
+      else if (tx.category === "prepaid") prepaidCount++;
+      else if (tx.category === "order") ordersCount++;
+      else if (tx.category === "stock") manualEditsCount++;
+      else if (tx.category === "exchange") exchangesCount++;
+    }
+
+    const selectedVariantObj = allVariants.find((v) => v.isSelected) || {
+      color: matchedColor.color,
+      size: matchedSize.size,
+      barcode: trimmedBarcode,
+      physicalQuantity: Number(matchedSize.quantity) || 0,
+      reservedQuantity: 0,
+      availableQuantity: Number(matchedSize.quantity) || 0,
+      pendingPrepaidQuantity: 0,
+      image: matchedColor.images?.[0] || null,
+      isSelected: true,
+    };
+
+    const firstProductImage =
+      selectedVariantObj.image ||
+      (product.colors || []).find((c) => c.images && c.images.length > 0)?.images?.[0] ||
+      null;
+
+    return res.json({
+      success: true,
+      data: {
+        query: {
+          barcode: trimmedBarcode,
+          from: from || null,
+          to: to || null,
+          scope: queryScope,
+        },
+        product: {
+          _id: product._id,
+          name: product.name,
+          price: product.price,
+          originalPrice: product.originalPrice,
+          fabric: product.fabric || "",
+          soldCount: product.soldCount || 0,
+          totalProductStock,
+          categories: (product.category || []).map((c) => c?.name || c).filter(Boolean),
+          image: firstProductImage,
+          createdAt: product.createdAt,
+          updatedAt: product.updatedAt,
+        },
+        variant: selectedVariantObj,
+        allVariants,
+        diagnostics: {
+          isBarcodeUnique: duplicateOccurrences.length === 1,
+          duplicateOccurrences: duplicateOccurrences.length > 1 ? duplicateOccurrences : [],
+          pendingPrepaidSales: pendingPrepaidDiagnostic,
+          unconfirmedOrders: unconfirmedOrdersDiagnostic,
+        },
+        summary: {
+          totalTransactions: transactions.length,
+          totalAdded,
+          totalDeducted,
+          netChange: totalAdded - totalDeducted,
+          salesCount,
+          prepaidCount,
+          ordersCount,
+          manualEditsCount,
+          exchangesCount,
+        },
+        transactions,
+      },
+    });
+  } catch (error) {
+    console.error("Error fetching barcode transactions:", error);
+    return res.status(500).json({
+      success: false,
+      message: "حدث خطأ أثناء جلب سجل معاملات الباركود",
+    });
   }
 };
 
