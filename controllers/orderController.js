@@ -153,6 +153,9 @@ exports.createOrder = async (req, res) => {
 
     const orderNumber = await getNextOrderNumber();
 
+    const now = new Date();
+    const initialStatus = status || "غير مؤكدة";
+
     const newOrder = await Order.create({
       fullName,
       phone,
@@ -167,11 +170,22 @@ exports.createOrder = async (req, res) => {
       discountAmount,
       notes,
       isPaid,
-      status,
+      status: initialStatus,
       source,
       createdBy: req.user._id,
       accountName,
       handedToShipping,
+      statusUpdatedAt: now,
+      statusHistory: [
+        {
+          fromStatus: null,
+          toStatus: initialStatus,
+          handedToShipping: !!handedToShipping,
+          changedBy: req.user._id,
+          changedAt: now,
+          note: "إنشاء الطلبية",
+        },
+      ],
     });
 
     // Update stock in DB if needed
@@ -208,16 +222,52 @@ exports.updateOrderStatus = async (req, res) => {
         .json({ success: false, message: "الطلبية غير موجودة" });
 
     const oldStatus = order.status;
+    const oldHandedToShipping = !!order.handedToShipping;
     let statusChanged = false;
+    let shippingChanged = false;
+    const now = new Date();
 
     if (status !== undefined && status !== oldStatus) {
       order.status = status;
-      order.statusUpdatedAt = new Date();
+      order.statusUpdatedAt = now;
       statusChanged = true;
     }
 
     if (handedToShipping !== undefined) {
+      if (!!handedToShipping !== oldHandedToShipping) {
+        shippingChanged = true;
+      }
       order.handedToShipping = handedToShipping;
+    }
+
+    if (!Array.isArray(order.statusHistory)) {
+      order.statusHistory = [];
+    }
+
+    if (statusChanged) {
+      order.statusHistory.push({
+        fromStatus: oldStatus,
+        toStatus: order.status,
+        handedToShipping: !!order.handedToShipping,
+        changedBy: req.user?._id,
+        changedAt: now,
+        note: shippingChanged
+          ? order.handedToShipping
+            ? "تغيير الحالة وتسليم لشركة التوصيل"
+            : "تغيير الحالة وإلغاء التسليم للتوصيل"
+          : "تغيير حالة الطلبية",
+      });
+    } else if (shippingChanged) {
+      order.statusHistory.push({
+        fromStatus: order.status,
+        toStatus: order.status,
+        handedToShipping: !!order.handedToShipping,
+        changedBy: req.user?._id,
+        changedAt: now,
+        note: order.handedToShipping
+          ? "تسليم الطلبية لشركة التوصيل"
+          : "إلغاء تسليم الطلبية للتوصيل",
+      });
     }
 
     await order.save();
@@ -416,28 +466,60 @@ exports.updateOrder = async (req, res) => {
     }
 
     // Update order
-    const updatedOrder = await Order.findByIdAndUpdate(
-      id,
-      {
-        fullName,
-        phone,
-        state,
-        deliveryType,
-        address: deliveryType === "منزل" ? address : "",
-        items,
-        total,
-        originalTotal: calculatedOriginalTotal,
-        profit: calculatedProfit,
-        discountAmount,
-        notes,
-        isPaid,
-        source,
-        status,
-        accountName,
-        handedToShipping,
-      },
-      { new: true, runValidators: true },
-    );
+    const now = new Date();
+    const statusChangedInEdit = status !== undefined && status !== order.status;
+    const shippingChangedInEdit =
+      handedToShipping !== undefined &&
+      !!handedToShipping !== !!order.handedToShipping;
+
+    const updatePayload = {
+      fullName,
+      phone,
+      state,
+      deliveryType,
+      address: deliveryType === "منزل" ? address : "",
+      items,
+      total,
+      originalTotal: calculatedOriginalTotal,
+      profit: calculatedProfit,
+      discountAmount,
+      notes,
+      isPaid,
+      source,
+      status,
+      accountName,
+      handedToShipping,
+    };
+
+    if (statusChangedInEdit) {
+      updatePayload.statusUpdatedAt = now;
+    }
+
+    const updateOps = { $set: updatePayload };
+    if (statusChangedInEdit || shippingChangedInEdit) {
+      updateOps.$push = {
+        statusHistory: {
+          fromStatus: order.status,
+          toStatus: status !== undefined ? status : order.status,
+          handedToShipping:
+            handedToShipping !== undefined
+              ? !!handedToShipping
+              : !!order.handedToShipping,
+          changedBy: req.user?._id,
+          changedAt: now,
+          note: statusChangedInEdit
+            ? "تغيير حالة الطلبية أثناء التعديل"
+            : !!handedToShipping
+              ? "تسليم الطلبية لشركة التوصيل"
+              : "إلغاء تسليم الطلبية للتوصيل",
+        },
+      };
+    }
+
+    const updatedOrder = await Order.findByIdAndUpdate(id, updateOps, {
+      new: true,
+      runValidators: true,
+    });
 
     res.json({
       success: true,

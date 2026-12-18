@@ -16,7 +16,8 @@ const {
   getOrdersHistory,
   getProfitHistory,
 } = require("../controllers/analyticsController");
-const { protect } = require("../middleware/authMiddleware");
+const { getDailyActivity } = require("../controllers/dailyActivityController");
+const { protect, authorizeRoles } = require("../middleware/authMiddleware");
 
 router.get("/summary", protect, getFullSummary);
 router.get("/top-products", protect, getTopProducts);
@@ -46,5 +47,8 @@ router.get("/expense-analysis", protect, getExpenseAnalysis);
 
 // In your routes file
 router.get('/total-revenue', protect, getTotalRevenue);
+
+// Admin daily comprehensive activity summary
+router.get('/daily-activity', protect, authorizeRoles('admin'), getDailyActivity);
 
 module.exports = router;

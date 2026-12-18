@@ -59,6 +59,35 @@ const ExchangeItemSchema = new mongoose.Schema(
   { _id: false },
 );
 
+const OrderStatusHistorySchema = new mongoose.Schema(
+  {
+    fromStatus: {
+      type: String,
+      default: null,
+    },
+    toStatus: {
+      type: String,
+      required: true,
+    },
+    handedToShipping: {
+      type: Boolean,
+    },
+    changedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+    changedAt: {
+      type: Date,
+      default: Date.now,
+    },
+    note: {
+      type: String,
+      default: "",
+    },
+  },
+  { _id: false },
+);
+
 const OrderSchema = new mongoose.Schema(
   {
     fullName: { type: String, required: true },
@@ -148,12 +177,17 @@ const OrderSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    statusHistory: {
+      type: [OrderStatusHistorySchema],
+      default: [],
+    },
   },
   { timestamps: true },
 );
 
 OrderSchema.index({ status: 1, "items.barcode": 1 });
 OrderSchema.index({ status: 1, statusUpdatedAt: 1 });
+OrderSchema.index({ "statusHistory.changedAt": 1 });
 OrderSchema.index({ createdAt: -1 });
 OrderSchema.index({ createdBy: 1 });
 
