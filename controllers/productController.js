@@ -1706,7 +1706,10 @@ exports.getBarcodeTransactions = async (req, res) => {
 
     // 3. Build unified transaction timeline
     const transactions = [];
-    const productCreatedTime = new Date(product.createdAt).getTime();
+    const productCreatedDate = product.createdAt
+      ? new Date(product.createdAt)
+      : new mongoose.Types.ObjectId(product._id).getTimestamp();
+    const productCreatedTime = productCreatedDate.getTime();
 
     // 3A. StockHistory entries (initial stock + quick quantity updates)
     for (const sh of stockHistories) {
@@ -1749,6 +1752,39 @@ exports.getBarcodeTransactions = async (req, res) => {
         meta: {
           oldQuantity,
           newQuantity,
+        },
+      });
+    }
+
+    // Fallback: if no initial creation record existed in StockHistory, emit creation date directly from Product.createdAt
+    const hasInitialCreationRecord = transactions.some(
+      (tx) => tx.type === "product_created"
+    );
+    if (!hasInitialCreationRecord && isWithinRange(productCreatedDate)) {
+      const anyInitStockLog = stockHistories.find(
+        (sh) =>
+          Math.abs(new Date(sh.createdAt).getTime() - productCreatedTime) < 10000
+      );
+
+      transactions.push({
+        id: `prod-created-${product._id}`,
+        date: productCreatedDate,
+        category: "stock",
+        type: "product_created",
+        typeLabel: "إنشاء المنتج",
+        color: queryScope === "barcode" ? matchedColor.color : null,
+        size: queryScope === "barcode" ? matchedSize.size : null,
+        barcode: queryScope === "barcode" ? trimmedBarcode : null,
+        quantityChange: 0,
+        affectsStock: false,
+        workerName: anyInitStockLog?.worker?.name || "غير مسجل",
+        referenceCode: null,
+        referenceId: null,
+        link: null,
+        details:
+          "تاريخ إنشاء المنتج المسجل في قاعدة البيانات (لا يوجد سجل كمية أولية محفوظ لهذا المقاس في تاريخ المخزون)",
+        meta: {
+          fromProductCreatedAt: true,
         },
       });
     }
@@ -2215,7 +2251,7 @@ exports.getBarcodeTransactions = async (req, res) => {
           totalProductStock,
           categories: (product.category || []).map((c) => c?.name || c).filter(Boolean),
           image: firstProductImage,
-          createdAt: product.createdAt,
+          createdAt: productCreatedDate,
           updatedAt: product.updatedAt,
         },
         variant: selectedVariantObj,
