@@ -105,15 +105,21 @@ ProductSchema.pre("validate", function (next) {
 });
 
 ProductSchema.index({ name: "text", description: "text" });
-ProductSchema.index({ "colors.sizes.barcode": 1 });
 ProductSchema.index({ "colors.color": 1 });
 ProductSchema.index({ category: 1 });
 ProductSchema.index({ price: 1 });
 ProductSchema.index({ createdAt: -1 });
 
 ProductSchema.virtual("totalStock").get(function () {
-  if (!this.variants || !Array.isArray(this.variants)) return 0;
-  return this.variants.reduce((sum, variant) => sum + variant.stock, 0);
+  if (!this.colors || !Array.isArray(this.colors)) return 0;
+  return this.colors.reduce((sum, color) => {
+    const sizes = Array.isArray(color.sizes) ? color.sizes : [];
+    const colorTotal = sizes.reduce(
+      (sSum, size) => sSum + (Number(size.quantity) || 0),
+      0
+    );
+    return sum + colorTotal;
+  }, 0);
 });
 
 module.exports = mongoose.model("Product", ProductSchema);

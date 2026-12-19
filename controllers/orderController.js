@@ -75,7 +75,9 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    let shouldDecreaseStock = status !== "غير مؤكدة" && status !== "ارجاع";
+    const initialStatus = status || "غير مؤكدة";
+    const shouldDecreaseStock =
+      initialStatus !== "غير مؤكدة" && initialStatus !== "ارجاع";
 
     for (const item of items) {
       const product = await Product.findById(item.product);
@@ -138,11 +140,6 @@ exports.createOrder = async (req, res) => {
           message: `الكمية غير متوفرة للمنتج ${product.name}. المتبقي ${availableQty} بعد حجز الطلبات.`,
         });
       }
-
-      // Decrease stock if needed
-      if (shouldDecreaseStock) {
-        foundSize.quantity = Math.max(foundSize.quantity - item.quantity, 0);
-      }
     }
 
     const calculatedOriginalTotal = items.reduce(
@@ -154,49 +151,81 @@ exports.createOrder = async (req, res) => {
     const orderNumber = await getNextOrderNumber();
 
     const now = new Date();
-    const initialStatus = status || "غير مؤكدة";
 
-    const newOrder = await Order.create({
-      fullName,
-      phone,
-      state,
-      deliveryType,
-      address: deliveryType === "منزل" ? address : "",
-      orderNumber,
-      items,
-      total,
-      originalTotal: calculatedOriginalTotal,
-      profit: calculatedProfit,
-      discountAmount,
-      notes,
-      isPaid,
-      status: initialStatus,
-      source,
-      createdBy: req.user._id,
-      accountName,
-      handedToShipping,
-      statusUpdatedAt: now,
-      statusHistory: [
-        {
-          fromStatus: null,
-          toStatus: initialStatus,
-          handedToShipping: !!handedToShipping,
-          changedBy: req.user._id,
-          changedAt: now,
-          note: "إنشاء الطلبية",
-        },
-      ],
-    });
-
-    // Update stock in DB if needed
+    // Atomically deduct stock and update soldCount via updateProductStock BEFORE creating order
+    const deductedItems = [];
     if (shouldDecreaseStock) {
-      for (const item of items) {
-        await Product.updateOne(
-          { _id: item.product, "colors.sizes.barcode": item.barcode },
-          { $inc: { "colors.$[].sizes.$[s].quantity": -item.quantity } },
-          { arrayFilters: [{ "s.barcode": item.barcode }] },
-        );
+      try {
+        for (const item of items) {
+          await updateProductStock(
+            item.product,
+            item.barcode,
+            -item.quantity,
+            true,
+          );
+          deductedItems.push(item);
+        }
+      } catch (stockErr) {
+        // Rollback any items already deducted in this request
+        for (const dItem of deductedItems) {
+          await updateProductStock(
+            dItem.product,
+            dItem.barcode,
+            dItem.quantity,
+            true,
+          ).catch(() => {});
+        }
+        return res.status(400).json({
+          success: false,
+          message: stockErr.message || "الكمية المتوفرة غير كافية",
+        });
       }
+    }
+
+    let newOrder;
+    try {
+      newOrder = await Order.create({
+        fullName,
+        phone,
+        state,
+        deliveryType,
+        address: deliveryType === "منزل" ? address : "",
+        orderNumber,
+        items,
+        total,
+        originalTotal: calculatedOriginalTotal,
+        profit: calculatedProfit,
+        discountAmount,
+        notes,
+        isPaid,
+        status: initialStatus,
+        source,
+        createdBy: req.user._id,
+        accountName,
+        handedToShipping,
+        statusUpdatedAt: now,
+        statusHistory: [
+          {
+            fromStatus: null,
+            toStatus: initialStatus,
+            handedToShipping: !!handedToShipping,
+            changedBy: req.user._id,
+            changedAt: now,
+            note: "إنشاء الطلبية",
+          },
+        ],
+      });
+    } catch (createErr) {
+      // Rollback deducted stock if Order.create fails
+      for (const dItem of deductedItems) {
+        await updateProductStock(
+          dItem.product,
+          dItem.barcode,
+          dItem.quantity,
+          true,
+        ).catch(() => {});
+      }
+      throw createErr;
     }
 
     res
@@ -270,9 +299,9 @@ exports.updateOrderStatus = async (req, res) => {
       });
     }
 
-    await order.save();
-
-    // Only adjust physical stock if status actually changed
+    // Adjust physical stock BEFORE saving order so failed stock checks never leave order status inconsistent
+    const deductedStatusItems = [];
+    const restoredStatusItems = [];
     if (statusChanged && status !== undefined) {
       const shouldDecreaseNew = status !== "غير مؤكدة" && status !== "ارجاع";
       const shouldDecreaseOld =
@@ -280,13 +309,29 @@ exports.updateOrderStatus = async (req, res) => {
 
       // If new status decreases stock and old status did not
       if (shouldDecreaseNew && !shouldDecreaseOld) {
-        for (const item of order.items) {
-          await updateProductStock(
-            item.product,
-            item.barcode,
-            -item.quantity,
-            true,
-          );
+        try {
+          for (const item of order.items) {
+            await updateProductStock(
+              item.product,
+              item.barcode,
+              -item.quantity,
+              true,
+            );
+            deductedStatusItems.push(item);
+          }
+        } catch (stockErr) {
+          for (const dItem of deductedStatusItems) {
+            await updateProductStock(
+              dItem.product,
+              dItem.barcode,
+              dItem.quantity,
+              true,
+            ).catch(() => {});
+          }
+          return res.status(400).json({
+            success: false,
+            message: stockErr.message || "الكمية المتوفرة غير كافية",
+          });
         }
       }
 
@@ -299,8 +344,31 @@ exports.updateOrderStatus = async (req, res) => {
             item.quantity,
             true,
           );
+          restoredStatusItems.push(item);
         }
       }
+    }
+
+    try {
+      await order.save();
+    } catch (saveErr) {
+      for (const dItem of deductedStatusItems) {
+        await updateProductStock(
+          dItem.product,
+          dItem.barcode,
+          dItem.quantity,
+          true,
+        ).catch(() => {});
+      }
+      for (const rItem of restoredStatusItems) {
+        await updateProductStock(
+          rItem.product,
+          rItem.barcode,
+          -rItem.quantity,
+          true,
+        ).catch(() => {});
+      }
+      throw saveErr;
     }
 
     res.json({ success: true, data: order });
@@ -377,9 +445,11 @@ exports.updateOrder = async (req, res) => {
     }
 
     // Stock change conditions
+    const effectiveStatus = status !== undefined ? status : order.status;
     const oldShouldDecrease =
       order.status !== "غير مؤكدة" && order.status !== "ارجاع";
-    const newShouldDecrease = status !== "غير مؤكدة" && status !== "ارجاع";
+    const newShouldDecrease =
+      effectiveStatus !== "غير مؤكدة" && effectiveStatus !== "ارجاع";
 
     // Validate new items stock BEFORE modifying any database stock
     for (const item of items) {
@@ -442,26 +512,60 @@ exports.updateOrder = async (req, res) => {
       }
     }
 
-    // Now that validation passed, perform stock adjustments
+    const calculatedOriginalTotal = items.reduce(
+      (sum, it) => sum + (it.originalPrice || 0) * (it.quantity || 1),
+      0,
+    );
+    const calculatedProfit = total - calculatedOriginalTotal;
+
+    // Now that validation passed, perform atomic stock adjustments with soldCount tracking
+    const rolledBackOldItems = [];
     if (oldShouldDecrease) {
-      // Add back old stock (rollback)
       for (const item of order.items) {
-        await Product.updateOne(
-          { _id: item.product, "colors.sizes.barcode": item.barcode },
-          { $inc: { "colors.$[].sizes.$[s].quantity": item.quantity } },
-          { arrayFilters: [{ "s.barcode": item.barcode }] },
+        await updateProductStock(
+          item.product,
+          item.barcode,
+          item.quantity,
+          true,
         );
+        rolledBackOldItems.push(item);
       }
     }
 
+    const deductedNewItems = [];
     if (newShouldDecrease) {
-      // Deduct new stock
-      for (const item of items) {
-        await Product.updateOne(
-          { _id: item.product, "colors.sizes.barcode": item.barcode },
-          { $inc: { "colors.$[].sizes.$[s].quantity": -item.quantity } },
-          { arrayFilters: [{ "s.barcode": item.barcode }] },
-        );
+      try {
+        for (const item of items) {
+          await updateProductStock(
+            item.product,
+            item.barcode,
+            -item.quantity,
+            true,
+          );
+          deductedNewItems.push(item);
+        }
+      } catch (stockErr) {
+        // Restore any newly deducted items and re-deduct old items if rollback happened
+        for (const dItem of deductedNewItems) {
+          await updateProductStock(
+            dItem.product,
+            dItem.barcode,
+            dItem.quantity,
+            true,
+          ).catch(() => {});
+        }
+        for (const rItem of rolledBackOldItems) {
+          await updateProductStock(
+            rItem.product,
+            rItem.barcode,
+            -rItem.quantity,
+            true,
+          ).catch(() => {});
+        }
+        return res.status(400).json({
+          success: false,
+          message: stockErr.message || "الكمية المتوفرة غير كافية",
+        });
       }
     }
 
@@ -516,10 +620,31 @@ exports.updateOrder = async (req, res) => {
       };
     }
 
-    const updatedOrder = await Order.findByIdAndUpdate(id, updateOps, {
-      new: true,
-      runValidators: true,
-    });
+    let updatedOrder;
+    try {
+      updatedOrder = await Order.findByIdAndUpdate(id, updateOps, {
+        new: true,
+        runValidators: true,
+      });
+    } catch (updateErr) {
+      for (const dItem of deductedNewItems) {
+        await updateProductStock(
+          dItem.product,
+          dItem.barcode,
+          dItem.quantity,
+          true,
+        ).catch(() => {});
+      }
+      for (const rItem of rolledBackOldItems) {
+        await updateProductStock(
+          rItem.product,
+          rItem.barcode,
+          -rItem.quantity,
+          true,
+        ).catch(() => {});
+      }
+      throw updateErr;
+    }
 
     res.json({
       success: true,
@@ -545,7 +670,7 @@ exports.deleteOrder = async (req, res) => {
         .status(404)
         .json({ success: false, message: "الطلبية غير موجودة" });
 
-    // If order had already deducted stock, roll it back before deleting
+    // If order had already deducted stock, roll it back before deleting (and reverse soldCount)
     const hadDeductedStock =
       order.status !== "غير مؤكدة" && order.status !== "ارجاع";
     if (hadDeductedStock && order.items && order.items.length > 0) {
@@ -554,7 +679,7 @@ exports.deleteOrder = async (req, res) => {
           item.product,
           item.barcode,
           item.quantity,
-          false
+          true
         );
       }
     }

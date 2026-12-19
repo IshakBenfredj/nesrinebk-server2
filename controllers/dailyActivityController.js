@@ -120,6 +120,7 @@ exports.getDailyActivity = async (req, res) => {
         $or: [
           { createdAt: dateCond },
           { finalPaymentAt: dateCond },
+          { cancelledAt: dateCond },
           { exchangedAt: dateCond },
           { "exchanges.exchangedAt": dateCond },
         ],
@@ -127,6 +128,7 @@ exports.getDailyActivity = async (req, res) => {
         .populate("cashier", "name")
         .populate("exchangeCashier", "name")
         .populate("finalCashier", "name")
+        .populate("cancelledBy", "name")
         .populate("items.product", "name")
         .populate("exchanges.originalItem.product", "name")
         .populate("exchanges.exchangedWith.product", "name")
@@ -207,6 +209,7 @@ exports.getDailyActivity = async (req, res) => {
         count: 0,
         prepaidCount: 0,
         finalPaymentsCount: 0,
+        cancelledPrepaidCount: 0,
         revenueTotal: 0,
         itemsSold: 0,
       },
@@ -266,6 +269,7 @@ exports.getDailyActivity = async (req, res) => {
       const discount = Number(s.discountAmount) || 0;
       const prepaid = Number(s.prepaidAmount) || 0;
       const currentTotal = Number(s.total) || 0;
+      const netTotal = Math.max(0, currentTotal - discount);
       const totalBeforeEx =
         s.totalBeforeExchange != null && s.totalBeforeExchange > 0
           ? Number(s.totalBeforeExchange)
@@ -276,7 +280,10 @@ exports.getDailyActivity = async (req, res) => {
         const formattedItems = initialItems.map(formatProductItem).filter(Boolean);
         const qtySum = formattedItems.reduce((sum, it) => sum + it.quantity, 0);
         const isPendingPrepaid =
-          !!s.isPrePaid && !s.finalPaymentAt && prepaid < currentTotal;
+          !!s.isPrePaid &&
+          !s.isCancelled &&
+          !s.finalPaymentAt &&
+          prepaid < netTotal;
 
         if (s.isPrePaid) {
           summary.sales.prepaidCount++;
@@ -294,7 +301,7 @@ exports.getDailyActivity = async (req, res) => {
           detailsParts.push(`العربون المدفوع: ${prepaid.toLocaleString("en-US")} دج`);
           if (isPendingPrepaid) {
             detailsParts.push(
-              `المتبقي: ${Math.max(0, currentTotal - prepaid).toLocaleString("en-US")} دج`
+              `المتبقي: ${Math.max(0, netTotal - prepaid).toLocaleString("en-US")} دج`
             );
           } else {
             detailsParts.push("مكتمل الدفع");
@@ -336,7 +343,7 @@ exports.getDailyActivity = async (req, res) => {
 
       // 1B. Prepaid final payment completed today
       if (s.isPrePaid && s.finalPaymentAt && isOnDay(s.finalPaymentAt)) {
-        const remainingPaid = Math.max(0, currentTotal - prepaid);
+        const remainingPaid = Math.max(0, netTotal - prepaid);
         summary.sales.finalPaymentsCount++;
         summary.sales.revenueTotal += remainingPaid;
 
@@ -351,7 +358,7 @@ exports.getDailyActivity = async (req, res) => {
           type: "sale_final_payment",
           typeLabel: "إتمام دفع فاتورة عربون",
           title: `إتمام دفع الفاتورة #${s.barcode}`,
-          details: `تم تحصيل المبلغ المتبقي: ${remainingPaid.toLocaleString("en-US")} دج (الإجمالي: ${currentTotal.toLocaleString("en-US")} دج)${sameDayNote}`,
+          details: `تم تحصيل المبلغ المتبقي: ${remainingPaid.toLocaleString("en-US")} دج (الصافي بعد التخفيض: ${netTotal.toLocaleString("en-US")} دج)${sameDayNote}`,
           workerName: s.finalCashier?.name || s.cashier?.name || "غير معروف",
           referenceCode: `#${s.barcode}`,
           link: `/sales/${s._id}`,
@@ -359,6 +366,47 @@ exports.getDailyActivity = async (req, res) => {
           amountDirection: "in",
           quantityChange: null,
           items: (s.items || []).map(formatProductItem).filter(Boolean),
+        });
+      }
+
+      // 1B2. Prepaid reservation cancelled today
+      if (s.isCancelled && s.cancelledAt && isOnDay(s.cancelledAt)) {
+        const returnedItems = (s.items || []).map(formatProductItem).filter(Boolean);
+        const returnedQty = returnedItems.reduce((sum, it) => sum + it.quantity, 0);
+        const isRefunded = s.prepaidFate === "refunded";
+
+        summary.sales.cancelledPrepaidCount++;
+        if (isRefunded) {
+          summary.sales.revenueTotal -= prepaid;
+        }
+
+        const createdDay = formatAlgeriaDateStr(s.createdAt);
+        const sameDayNote =
+          createdDay !== dateStr ? ` | فاتورة أُنشئت يوم ${createdDay}` : "";
+        const fateText = isRefunded
+          ? `تم إرجاع مبلغ العربون (${prepaid.toLocaleString("en-US")} دج) للزبون`
+          : `تم الاحتفاظ بمبلغ العربون (${prepaid.toLocaleString("en-US")} دج) للمتجر`;
+        const noteText = s.cancellationNote ? ` | ملاحظة: ${s.cancellationNote}` : "";
+
+        events.push({
+          id: `sale-cancelled-${s._id}`,
+          timestamp: s.cancelledAt,
+          category: "sales",
+          type: isRefunded
+            ? "sale_prepaid_cancelled_refunded"
+            : "sale_prepaid_cancelled_kept",
+          typeLabel: isRefunded
+            ? "إلغاء عربون (إرجاع المبلغ)"
+            : "إلغاء عربون (الاحتفاظ بالمبلغ)",
+          title: `إلغاء حجز الفاتورة #${s.barcode}`,
+          details: `أُعيدت ${returnedQty} قطعة للمخزون تلقائياً | ${fateText}${noteText}${sameDayNote}`,
+          workerName: s.cancelledBy?.name || s.cashier?.name || "الأدمن",
+          referenceCode: `#${s.barcode}`,
+          link: `/sales/${s._id}`,
+          amount: prepaid > 0 ? prepaid : null,
+          amountDirection: isRefunded ? "out" : "neutral",
+          quantityChange: returnedQty > 0 ? +returnedQty : null,
+          items: returnedItems,
         });
       }
 

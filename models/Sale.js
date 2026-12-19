@@ -149,6 +149,26 @@ const SaleSchema = new mongoose.Schema(
     exchangedAt: {
       type: Date,
     },
+    isCancelled: {
+      type: Boolean,
+      default: false,
+    },
+    cancelledAt: {
+      type: Date,
+    },
+    cancelledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+    prepaidFate: {
+      type: String,
+      enum: ["refunded", "kept"],
+    },
+    cancellationNote: {
+      type: String,
+      trim: true,
+      default: "",
+    },
   },
   {
     timestamps: true,
@@ -164,19 +184,26 @@ SaleSchema.index({ cashier: 1 });
 SaleSchema.index({ "items.product": 1 });
 SaleSchema.index({ isPrePaid: 1, finalPaymentAt: 1 });
 SaleSchema.index({ isExchanged: 1, exchangedAt: 1 });
+SaleSchema.index({ isCancelled: 1, cancelledAt: 1 });
 
 SaleSchema.virtual("remainingAmount").get(function () {
-  return this.total - (this.prepaidAmount || 0);
+  if (this.isCancelled) return 0;
+  const netTotal = Math.max(0, (this.total || 0) - (this.discountAmount || 0));
+  return Math.max(0, netTotal - (this.prepaidAmount || 0));
 });
 
 SaleSchema.virtual("isFullyPaid").get(function () {
+  if (this.isCancelled) return false;
   if (!this.isPrePaid) return true;
-  return !!this.finalPaymentAt || this.prepaidAmount >= this.total;
+  const netTotal = Math.max(0, (this.total || 0) - (this.discountAmount || 0));
+  return !!this.finalPaymentAt || (this.prepaidAmount || 0) >= netTotal;
 });
 
 SaleSchema.virtual("paymentStatus").get(function () {
+  if (this.isCancelled) return "cancelled";
   if (!this.isPrePaid) return "completed";
-  if (this.prepaidAmount >= this.total) return "completed_at_creation";
+  const netTotal = Math.max(0, (this.total || 0) - (this.discountAmount || 0));
+  if ((this.prepaidAmount || 0) >= netTotal) return "completed_at_creation";
   if (this.finalPaymentAt) return "completed_later";
   return "prepaid_pending";
 });

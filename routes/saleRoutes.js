@@ -40,6 +40,12 @@ router.patch(
   authorizeRoles("worker", "admin"),
   saleController.completeSalePayment
 );
+router.patch(
+  "/cancel-prepaid/:id",
+  protect,
+  authorizeRoles("admin"),
+  saleController.cancelPrepaidSale
+);
 
 router.delete(
   "/:id",

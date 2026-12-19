@@ -1527,6 +1527,7 @@ exports.getBarcodeTransactions = async (req, res) => {
                     { createdAt: dateCond },
                     { exchangedAt: dateCond },
                     { finalPaymentAt: dateCond },
+                    { cancelledAt: dateCond },
                     { "exchanges.exchangedAt": dateCond },
                   ],
                 },
@@ -1537,6 +1538,7 @@ exports.getBarcodeTransactions = async (req, res) => {
         .populate("cashier", "name")
         .populate("exchangeCashier", "name")
         .populate("finalCashier", "name")
+        .populate("cancelledBy", "name")
         .sort({ createdAt: 1 })
         .lean(),
 
@@ -1586,6 +1588,7 @@ exports.getBarcodeTransactions = async (req, res) => {
       // Always fetch ALL pending prepaid sales for this product (already deducted from stock!)
       Sale.find({
         isPrePaid: true,
+        isCancelled: { $ne: true },
         $or: [{ finalPaymentAt: null }, { finalPaymentAt: { $exists: false } }],
         $and: [
           {
@@ -1643,7 +1646,9 @@ exports.getBarcodeTransactions = async (req, res) => {
     for (const s of pendingPrepaidSalesAll) {
       const prepaid = Number(s.prepaidAmount) || 0;
       const total = Number(s.total) || 0;
-      if (prepaid >= total) continue; // already fully paid at creation
+      const discount = Number(s.discountAmount) || 0;
+      const netTotal = Math.max(0, total - discount);
+      if (prepaid >= netTotal) continue; // already fully paid at creation
 
       let matchedQtyInSale = 0;
       const matchedSaleItems = [];
@@ -1672,9 +1677,9 @@ exports.getBarcodeTransactions = async (req, res) => {
           createdAt: s.createdAt,
           cashier: s.cashier?.name || "غير معروف",
           total,
-          discountAmount: Number(s.discountAmount) || 0,
+          discountAmount: discount,
           prepaidAmount: prepaid,
-          remainingAmount: Math.max(0, total - prepaid),
+          remainingAmount: Math.max(0, netTotal - prepaid),
           quantity: matchedQtyInSale,
           items: matchedSaleItems,
         });
@@ -1889,8 +1894,9 @@ exports.getBarcodeTransactions = async (req, res) => {
       const prepaid = Number(s.prepaidAmount) || 0;
       const total = Number(s.total) || 0;
       const discount = Number(s.discountAmount) || 0;
+      const netTotal = Math.max(0, total - discount);
       const isPendingPrepaid =
-        !!s.isPrePaid && !s.finalPaymentAt && prepaid < total;
+        !!s.isPrePaid && !s.isCancelled && !s.finalPaymentAt && prepaid < netTotal;
 
       // Initial sale event at s.createdAt
       if (isWithinRange(s.createdAt)) {
@@ -1908,16 +1914,22 @@ exports.getBarcodeTransactions = async (req, res) => {
           }
 
           if (s.isPrePaid) {
-            if (isPendingPrepaid) {
+            if (s.isCancelled) {
+              type = "sale_prepaid_completed";
+              typeLabel = "بيع بعربون (أُلغي لاحقاً)";
+              detailsParts.push(
+                `عربون مدفوع: ${prepaid.toLocaleString("en-US")} دج (أُلغي الحجز لاحقاً وأُعيدت القطعة للمخزون)`
+              );
+            } else if (isPendingPrepaid) {
               type = "sale_prepaid_pending";
               typeLabel = "بيع بعربون (غير مكتمل)";
               detailsParts.push(
-                `عربون مدفوع: ${prepaid.toLocaleString("en-US")} دج — متبقي: ${Math.max(0, total - prepaid).toLocaleString("en-US")} دج`
+                `عربون مدفوع: ${prepaid.toLocaleString("en-US")} دج — متبقي: ${Math.max(0, netTotal - prepaid).toLocaleString("en-US")} دج`
               );
             } else {
               type = "sale_prepaid_completed";
               typeLabel = "بيع بعربون (مكتمل)";
-              detailsParts.push(`دفع مسبق مكتمل (${total.toLocaleString("en-US")} دج)`);
+              detailsParts.push(`دفع مسبق مكتمل (${netTotal.toLocaleString("en-US")} دج)`);
             }
           }
 
@@ -1982,6 +1994,42 @@ exports.getBarcodeTransactions = async (req, res) => {
               saleBarcode: s.barcode,
               total,
               prepaidAmount: prepaid,
+            },
+          });
+        }
+      }
+
+      // If a prepaid sale was cancelled within the selected date range (stock restored!)
+      if (s.isCancelled && s.cancelledAt && isWithinRange(s.cancelledAt)) {
+        for (let idx = 0; idx < (s.items || []).length; idx++) {
+          const it = s.items[idx];
+          if (!matchesScopeItem(it)) continue;
+          const qty = Number(it.quantity) || 1;
+          const fateText =
+            s.prepaidFate === "refunded"
+              ? `إرجاع مبلغ العربون (${prepaid.toLocaleString("en-US")} دج) للزبون`
+              : `الاحتفاظ بمبلغ العربون (${prepaid.toLocaleString("en-US")} دج) للمتجر`;
+          transactions.push({
+            id: `sale-cancelled-${s._id}-item-${idx}`,
+            date: s.cancelledAt,
+            category: "prepaid",
+            type: "sale_prepaid_cancelled",
+            typeLabel: "إلغاء حجز عربون (إرجاع للمخزون)",
+            color: it.color,
+            size: it.size,
+            barcode: normBc(it.barcode),
+            quantityChange: +qty,
+            affectsStock: true,
+            workerName: s.cancelledBy?.name || s.cashier?.name || "الأدمن",
+            referenceCode: `#${s.barcode}`,
+            referenceId: String(s._id),
+            link: `/sales/${s._id}`,
+            details: `تم إلغاء حجز الفاتورة وإرجاع القطعة للمخزون | ${fateText}${s.cancellationNote ? ` | ملاحظة: ${s.cancellationNote}` : ""}`,
+            meta: {
+              saleBarcode: s.barcode,
+              prepaidAmount: prepaid,
+              prepaidFate: s.prepaidFate,
+              cancellationNote: s.cancellationNote || "",
             },
           });
         }

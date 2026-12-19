@@ -10,14 +10,45 @@ const {
   isMonthlyExpenseDueOnSpecificDate,
 } = require("../utils/expenseHelpers");
 
+// Algeria local timezone is UTC+1 year-round (Africa/Algiers, no DST)
+const ALGERIA_OFFSET_MS = 60 * 60 * 1000;
+
+function toAlgeriaDateStr(d) {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (isNaN(dt.getTime())) return "";
+  return new Date(dt.getTime() + ALGERIA_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function getAlgeriaDayBounds(dateStr) {
+  const clean = String(dateStr || "").trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return {
+      start: new Date(`${clean}T00:00:00.000+01:00`),
+      end: new Date(`${clean}T23:59:59.999+01:00`),
+    };
+  }
+  const fallbackStr = toAlgeriaDateStr(dateStr || new Date());
+  return {
+    start: new Date(`${fallbackStr}T00:00:00.000+01:00`),
+    end: new Date(`${fallbackStr}T23:59:59.999+01:00`),
+  };
+}
+
+function getAlgeriaTodayStr() {
+  return toAlgeriaDateStr(new Date());
+}
+
 function makeDateMatcher(type, singleDate, from, to) {
   if (type === "day") {
-    return (d) => d.toISOString().slice(0, 10) === singleDate;
+    return (d) => toAlgeriaDateStr(d) === singleDate;
   }
-  // range
-  const fromMs = new Date(from).setHours(0, 0, 0, 0);
-  const toMs = new Date(to).setHours(23, 59, 59, 999);
-  return (d) => d >= fromMs && d <= toMs;
+  // range (using exact Algeria UTC+1 day boundaries)
+  const fromMs = getAlgeriaDayBounds(from).start.getTime();
+  const toMs = getAlgeriaDayBounds(to).end.getTime();
+  return (d) => {
+    const ms = d instanceof Date ? d.getTime() : new Date(d).getTime();
+    return ms >= fromMs && ms <= toMs;
+  };
 }
 
 function getSaleOriginalTotal(sale) {
@@ -120,13 +151,26 @@ function computeSalesForPeriod(sales, dateMatches) {
         totalSales += prepaid;
       }
 
+      // B2. في حال إلغاء حجز العربون
+      if (sale.isCancelled) {
+        const cancelledAt = sale.cancelledAt ? new Date(sale.cancelledAt) : null;
+        if (cancelledAt && dateMatches(cancelledAt)) {
+          if (sale.prepaidFate === "refunded") {
+            totalSales -= prepaid;
+          } else if (sale.prepaidFate === "kept") {
+            profitSales += prepaid;
+          }
+        }
+        return;
+      }
+
       if (!isExchanged) {
         // C. دفع مسبق بدون استبدال — إكمال الدفع
         if (isCompleted && dateMatches(finalPaymentAt)) {
           const remaining = sale.total - prepaid;
           if (remaining > 0) totalSales += remaining;
           totalSales -= discount; // التخفيض مرة واحدة عند الاكتمال
-          profitSales += sale.profit; // الربح الكامل عند الاكتمال
+          profitSales += sale.profit - discount; // الربح الصافي بعد طرح التخفيض عند الاكتمال
         }
       } else {
         // دفع مسبق + استبدال
@@ -178,12 +222,21 @@ function computeSalesAllTime(sales) {
     }
 
     // PrePaid
+    if (sale.isCancelled) {
+      if (sale.prepaidFate === "kept") {
+        allTimeSales += prepaid;
+        allTimeSalesProfit += prepaid;
+      }
+      // If refunded: net revenue = 0 and profit = 0
+      return;
+    }
+
     if (!completed) {
       allTimeSales += prepaid; // only prepaid has been received
       // profit deferred
     } else {
       allTimeSales += sale.total - discount; // full amount
-      allTimeSalesProfit += sale.profit;
+      allTimeSalesProfit += sale.profit - discount;
     }
 
     // Exchanges for pending prepaid (guard)
@@ -365,11 +418,12 @@ function computeExpenses(expenses, type, singleDate, from, to) {
 
 function isInPeriod(d, type, singleDate, from, to) {
   if (type === "day") {
-    return d.toISOString().slice(0, 10) === singleDate;
+    return toAlgeriaDateStr(d) === singleDate;
   }
-  const fromMs = new Date(from).setHours(0, 0, 0, 0);
-  const toMs = new Date(to).setHours(23, 59, 59, 999);
-  return d >= fromMs && d <= toMs;
+  const fromMs = getAlgeriaDayBounds(from).start.getTime();
+  const toMs = getAlgeriaDayBounds(to).end.getTime();
+  const ms = d instanceof Date ? d.getTime() : new Date(d).getTime();
+  return ms >= fromMs && ms <= toMs;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -397,7 +451,7 @@ exports.getFullSummary = async (req, res) => {
     /* ── 1. Sales ── */
     const allSales = await Sale.find()
       .select(
-        "createdAt finalPaymentAt exchangedAt discountAmount prepaidAmount isPrePaid isExchanged total totalBeforeExchange profit profitBeforeExchange exchanges"
+        "createdAt finalPaymentAt exchangedAt cancelledAt isCancelled prepaidFate discountAmount prepaidAmount isPrePaid isExchanged total totalBeforeExchange profit profitBeforeExchange exchanges"
       )
       .lean();
     const { totalSales, profitSales } = computeSalesForPeriod(
@@ -638,6 +692,15 @@ function computeSalesRevenue(sales, filter, opts = {}) {
       revenue += prepaid;
     }
 
+    // B2: إلغاء العربون مع إرجاع المبلغ للزبون يخصمه من الخزينة يوم الإلغاء
+    if (sale.isCancelled) {
+      const cancelAt = sale.cancelledAt ? new Date(sale.cancelledAt) : null;
+      if (sale.prepaidFate === "refunded" && cancelAt && withinBound(cancelAt)) {
+        revenue -= prepaid;
+      }
+      return;
+    }
+
     // C: الإكمال
     if (finalAt && withinBound(finalAt)) {
       const remaining = sale.total - prepaid;
@@ -671,7 +734,7 @@ exports.getTotalRevenue = async (req, res) => {
   try {
     const allSales = await Sale.find()
       .select(
-        "discountAmount prepaidAmount isPrePaid finalPaymentAt createdAt isExchanged exchanges total"
+        "discountAmount prepaidAmount isPrePaid finalPaymentAt createdAt isExchanged exchanges total isCancelled cancelledAt prepaidFate"
       )
       .lean();
 
@@ -981,13 +1044,9 @@ exports.getTotalRevenue = async (req, res) => {
 exports.getRevenueHistory = async (req, res) => {
   try {
     let { date } = req.query;
-    if (!date) date = new Date().toISOString().split("T")[0];
+    if (!date) date = getAlgeriaTodayStr();
 
-    const startOfDay = new Date(date);
-    startOfDay.setHours(0, 0, 0, 0);
-
-    const endOfDay = new Date(date);
-    endOfDay.setHours(23, 59, 59, 999);
+    const { start: startOfDay, end: endOfDay } = getAlgeriaDayBounds(date);
 
     // نهاية اليوم السابق
     const prevDayEnd = new Date(startOfDay.getTime() - 1);
@@ -999,11 +1058,12 @@ exports.getRevenueHistory = async (req, res) => {
       $or: [
         { createdAt: { $lte: prevDayEnd } },
         { finalPaymentAt: { $lte: prevDayEnd } },
+        { cancelledAt: { $lte: prevDayEnd } },
         { "exchanges.exchangedAt": { $lte: prevDayEnd } },
       ],
     })
       .select(
-        "createdAt finalPaymentAt exchanges isPrePaid prepaidAmount total discountAmount isExchanged totalBeforeExchange"
+        "createdAt finalPaymentAt cancelledAt isCancelled prepaidFate exchanges isPrePaid prepaidAmount total discountAmount isExchanged totalBeforeExchange"
       )
       .lean();
 
@@ -1063,11 +1123,12 @@ exports.getRevenueHistory = async (req, res) => {
       $or: [
         { createdAt: { $lte: endOfDay } },
         { finalPaymentAt: { $lte: endOfDay } },
+        { cancelledAt: { $lte: endOfDay } },
         { "exchanges.exchangedAt": { $lte: endOfDay } },
       ],
     })
       .select(
-        "createdAt finalPaymentAt exchanges isPrePaid prepaidAmount total discountAmount isExchanged totalBeforeExchange"
+        "createdAt finalPaymentAt cancelledAt isCancelled prepaidFate exchanges isPrePaid prepaidAmount total discountAmount isExchanged totalBeforeExchange"
       )
       .lean();
 
@@ -1125,11 +1186,12 @@ exports.getRevenueHistory = async (req, res) => {
       $or: [
         { createdAt: { $gte: startOfDay, $lte: endOfDay } },
         { finalPaymentAt: { $gte: startOfDay, $lte: endOfDay } },
+        { cancelledAt: { $gte: startOfDay, $lte: endOfDay } },
         { "exchanges.exchangedAt": { $gte: startOfDay, $lte: endOfDay } },
       ],
     })
       .select(
-        "createdAt finalPaymentAt exchanges isPrePaid prepaidAmount total discountAmount isExchanged barcode totalBeforeExchange"
+        "createdAt finalPaymentAt cancelledAt isCancelled prepaidFate exchanges isPrePaid prepaidAmount total discountAmount isExchanged barcode totalBeforeExchange"
       )
       .lean();
 
@@ -1175,6 +1237,12 @@ exports.getRevenueHistory = async (req, res) => {
 
       const createdInDay = createdAt >= startOfDay && createdAt <= endOfDay;
       const completedInDay = finalAt && finalAt >= startOfDay && finalAt <= endOfDay;
+      const cancelledAt = sale.cancelledAt ? new Date(sale.cancelledAt) : null;
+      const cancelledInDay =
+        sale.isCancelled &&
+        cancelledAt &&
+        cancelledAt >= startOfDay &&
+        cancelledAt <= endOfDay;
 
       const exchangesInDay = (sale.exchanges || []).filter((ex) => {
         const d = new Date(ex.exchangedAt);
@@ -1202,6 +1270,15 @@ exports.getRevenueHistory = async (req, res) => {
             description: `دفع مسبق — ${sale.barcode || "غير معروف"}`,
             amount: prepaid,
             timestamp: sale.createdAt,
+          });
+        }
+
+        if (cancelledInDay && sale.prepaidFate === "refunded" && prepaid > 0) {
+          changes.push({
+            type: "prepaid_refund",
+            description: `إلغاء عربون (إرجاع المبلغ للزبون) — ${sale.barcode || "غير معروف"}`,
+            amount: -prepaid,
+            timestamp: sale.cancelledAt,
           });
         }
 
@@ -1309,6 +1386,7 @@ exports.getRevenueHistory = async (req, res) => {
           hour: "2-digit",
           minute: "2-digit",
           hour12: false,
+          timeZone: "Africa/Algiers",
         }),
       };
     });
@@ -1975,19 +2053,8 @@ exports.getInventoryAlerts = async (req, res) => {
 exports.getHourlySalesPattern = async (req, res) => {
   try {
     const { date } = req.query;
-    let targetDate;
-
-    if (date) {
-      targetDate = new Date(date);
-    } else {
-      targetDate = new Date();
-    }
-
-    const startOfDay = new Date(targetDate);
-    startOfDay.setHours(0, 0, 0, 0);
-
-    const endOfDay = new Date(targetDate);
-    endOfDay.setHours(23, 59, 59, 999);
+    const targetDateStr = date ? String(date).trim() : getAlgeriaTodayStr();
+    const { start: startOfDay, end: endOfDay } = getAlgeriaDayBounds(targetDateStr);
 
     // Sales pattern
     const salesPattern = await Sale.aggregate([
@@ -1998,7 +2065,7 @@ exports.getHourlySalesPattern = async (req, res) => {
       },
       {
         $group: {
-          _id: { $hour: "$createdAt" },
+          _id: { $hour: { date: "$createdAt", timezone: "+01:00" } },
           count: { $sum: 1 },
           revenue: { $sum: "$total" },
           profit: { $sum: "$profit" },
@@ -2016,7 +2083,7 @@ exports.getHourlySalesPattern = async (req, res) => {
       },
       {
         $group: {
-          _id: { $hour: "$createdAt" },
+          _id: { $hour: { date: "$createdAt", timezone: "+01:00" } },
           count: { $sum: 1 },
           revenue: { $sum: "$totalPrice" },
         },
@@ -2051,7 +2118,7 @@ exports.getHourlySalesPattern = async (req, res) => {
     res.json({
       success: true,
       data: hourlyData,
-      date: targetDate.toISOString().split("T")[0],
+      date: targetDateStr,
     });
   } catch (error) {
     console.error("Error in getHourlySalesPattern:", error);
@@ -2150,18 +2217,13 @@ exports.getExpenseAnalysis = async (req, res) => {
 };
 function buildDateRange(type, date, from, to) {
   if (type === "day") {
-    const start = new Date(date);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(date);
-    end.setHours(23, 59, 59, 999);
-    return { start, end };
+    return getAlgeriaDayBounds(date);
   }
-  // range
-  const start = new Date(from);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(to);
-  end.setHours(23, 59, 59, 999);
-  return { start, end };
+  // range (Algeria UTC+1)
+  return {
+    start: getAlgeriaDayBounds(from).start,
+    end: getAlgeriaDayBounds(to).end,
+  };
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -2220,14 +2282,12 @@ exports.getExpensesHistory = async (req, res) => {
         .json({ success: false, message: "يرجى تحديد من وإلى" });
     }
 
-    // ── نطاق التاريخ ──
+    // ── نطاق التاريخ (توقيت الجزائر UTC+1) ──
     const startDate = type === "day" ? date : from;
     const endDate = type === "day" ? date : to;
 
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+    const start = getAlgeriaDayBounds(startDate).start;
+    const end = getAlgeriaDayBounds(endDate).end;
 
     // ── جلب كل المصاريف ──
     const allExpenses = await Expense.find()
@@ -2249,8 +2309,8 @@ exports.getExpensesHistory = async (req, res) => {
         const createdAt = new Date(exp.createdAt);
 
         if (!exp.isFixed) {
-          // مصروف عادي → يظهر فقط في يوم إنشائه
-          const expDate = createdAt.toISOString().slice(0, 10);
+          // مصروف عادي → يظهر فقط في يوم إنشائه (بتوقيت الجزائر UTC+1)
+          const expDate = toAlgeriaDateStr(createdAt);
           if (expDate !== date) return;
 
           const entry = buildEntry(exp, exp.amount, createdAt);
@@ -2382,8 +2442,9 @@ function buildEntry(exp, amount, timestamp, fixedLabel = null) {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
+      timeZone: "Africa/Algiers",
     }),
-    date: d.toLocaleDateString("ar-DZ"),
+    date: d.toLocaleDateString("ar-DZ", { timeZone: "Africa/Algiers" }),
   };
 }
 
@@ -2412,7 +2473,7 @@ exports.getOrdersHistory = async (req, res) => {
     }
 
     const effectiveDate =
-      type === "day" ? date : new Date().toISOString().slice(0, 10);
+      type === "day" ? date : getAlgeriaTodayStr();
     const { start, end } = buildDateRange(type, effectiveDate, from, to);
 
     const orders = await Order.find({
@@ -2463,8 +2524,11 @@ exports.getOrdersHistory = async (req, res) => {
           hour: "2-digit",
           minute: "2-digit",
           hour12: false,
+          timeZone: "Africa/Algiers",
         }),
-        date: new Date(order.statusUpdatedAt).toLocaleDateString("ar-DZ"),
+        date: new Date(order.statusUpdatedAt).toLocaleDateString("ar-DZ", {
+          timeZone: "Africa/Algiers",
+        }),
       };
     });
 
@@ -2526,14 +2590,12 @@ exports.getProfitHistory = async (req, res) => {
         .status(400)
         .json({ success: false, message: "يرجى تحديد من وإلى" });
 
-    /* ── helpers ── */
+    /* ── helpers (Algeria UTC+1) ── */
     const startDate = type === "day" ? date : from;
     const endDate = type === "day" ? date : to;
 
-    const periodStart = new Date(startDate);
-    periodStart.setHours(0, 0, 0, 0);
-    const periodEnd = new Date(endDate);
-    periodEnd.setHours(23, 59, 59, 999);
+    const periodStart = getAlgeriaDayBounds(startDate).start;
+    const periodEnd = getAlgeriaDayBounds(endDate).end;
 
     const inPeriod = (d) => d >= periodStart && d <= periodEnd;
 
@@ -2606,11 +2668,31 @@ exports.getProfitHistory = async (req, res) => {
         }
       }
 
+      /* C. PrePaid, cancelled */
+      if (isPrePaid && sale.isCancelled) {
+        const cancelledAt = sale.cancelledAt ? new Date(sale.cancelledAt) : null;
+        if (
+          sale.prepaidFate === "kept" &&
+          cancelledAt &&
+          inPeriod(cancelledAt) &&
+          prepaid > 0
+        ) {
+          totalSalesProfit += prepaid;
+          saleEntries.push({
+            timestamp: cancelledAt,
+            label: `إلغاء عربون (الاحتفاظ بالمبلغ) — ${sale.barcode}`,
+            profit: prepaid,
+            type: "prepaid_kept",
+          });
+        }
+        return;
+      }
+
       /* C. PrePaid, no exchange */
       if (isPrePaid && !isExchanged) {
         // profit deferred until completion
         if (isCompleted && finalPaymentAt && inPeriod(finalPaymentAt)) {
-          const p = sale.profit;
+          const p = sale.profit - discount;
           totalSalesProfit += p;
           saleEntries.push({
             timestamp: finalPaymentAt,
@@ -2924,8 +3006,11 @@ function fmtTime(d) {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
+    timeZone: "Africa/Algiers",
   });
 }
 function fmtDate(d) {
-  return new Date(d).toLocaleDateString("ar-DZ");
+  return new Date(d).toLocaleDateString("ar-DZ", {
+    timeZone: "Africa/Algiers",
+  });
 }

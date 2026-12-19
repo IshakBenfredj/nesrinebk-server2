@@ -258,6 +258,13 @@ exports.exchangeProducts = async (req, res) => {
       });
     }
 
+    if (sale.isCancelled) {
+      return res.status(400).json({
+        success: false,
+        message: "لا يمكن استبدال منتجات فاتورة عربون ملغاة",
+      });
+    }
+
     const now = new Date();
     const saleTime = new Date(sale.createdAt);
     const hoursDiff = (now - saleTime) / (1000 * 60 * 60);
@@ -486,6 +493,13 @@ exports.completeSalePayment = async (req, res) => {
       });
     }
 
+    if (sale.isCancelled) {
+      return res.status(400).json({
+        success: false,
+        message: "لا يمكن إتمام الدفع لفاتورة عربون ملغاة",
+      });
+    }
+
     if (sale.finalPaymentAt) {
       return res.status(400).json({
         success: false,
@@ -501,6 +515,9 @@ exports.completeSalePayment = async (req, res) => {
 
     // ── Response ───────────────────────────────────────────────────
 
+    const netTotal = Math.max(0, (sale.total || 0) - (sale.discountAmount || 0));
+    const remainingWas = Math.max(0, netTotal - (sale.prepaidAmount || 0));
+
     return res.status(200).json({
       success: true,
       message: "تم إتمام الدفع بنجاح",
@@ -508,8 +525,10 @@ exports.completeSalePayment = async (req, res) => {
         saleId: sale._id,
         barcode: sale.barcode,
         total: sale.total,
+        discountAmount: sale.discountAmount || 0,
+        finalTotal: netTotal,
         prepaidAmount: sale.prepaidAmount,
-        remainingWas: sale.total - sale.prepaidAmount,
+        remainingWas,
         completedAt: sale.finalPaymentAt.toISOString(),
         // status can be computed on frontend or via virtual if you add it
       },
@@ -520,6 +539,124 @@ exports.completeSalePayment = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "حدث خطأ أثناء إتمام عملية الدفع",
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * @route   PATCH /api/sales/cancel-prepaid/:id
+ * @desc    Cancel a pending prepaid reservation: restore stock, set deposit fate (refunded/kept), adjust bonus, keep audit record
+ * @access  Private (admin)
+ */
+exports.cancelPrepaidSale = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { prepaidFate, note = "" } = req.body || {};
+    const adminId = req.user._id;
+
+    if (!["refunded", "kept"].includes(prepaidFate)) {
+      return res.status(400).json({
+        success: false,
+        message: "يرجى تحديد مصير مبلغ العربون (مُرجع للزبون أو محتفظ به للمتجر)",
+      });
+    }
+
+    const sale = await Sale.findById(id);
+    if (!sale) {
+      return res.status(404).json({
+        success: false,
+        message: "الفاتورة غير موجودة",
+      });
+    }
+
+    if (!sale.isPrePaid) {
+      return res.status(400).json({
+        success: false,
+        message: "هذه الفاتورة ليست من نوع الدفع المسبق (عربون)",
+      });
+    }
+
+    if (sale.isCancelled) {
+      return res.status(400).json({
+        success: false,
+        message: "تم إلغاء فاتورة العربون هذه مسبقاً",
+      });
+    }
+
+    const netTotal = Math.max(0, (sale.total || 0) - (sale.discountAmount || 0));
+    if (sale.finalPaymentAt || (sale.prepaidAmount || 0) >= netTotal) {
+      return res.status(400).json({
+        success: false,
+        message: "لا يمكن إلغاء فاتورة تم إتمام دفعها بالكامل",
+      });
+    }
+
+    // 1. Return all reserved items back to physical stock and reverse soldCount
+    const stockUpdates = (sale.items || []).map((item) =>
+      updateProductStock(item.product, item.barcode, item.quantity, true),
+    );
+    await Promise.all(stockUpdates);
+
+    // 2. Subtract bonus from worker's pending period if applicable
+    if (sale.bonusAmount > 0) {
+      const period = await BonusPeriod.findOne({
+        user: sale.cashier,
+        status: "pending",
+        endDate: null,
+      });
+
+      if (period) {
+        period.bonusAmount -= sale.bonusAmount;
+        if (period.bonusAmount < 0) period.bonusAmount = 0;
+        period.finalBonus = period.bonusAmount + (period.adjustmentsTotal || 0);
+        await period.save();
+      }
+      sale.bonusAmount = 0;
+    }
+
+    // 3. Mark sale as cancelled without deleting it
+    sale.isCancelled = true;
+    sale.cancelledAt = new Date();
+    sale.cancelledBy = adminId;
+    sale.prepaidFate = prepaidFate;
+    sale.cancellationNote = String(note || "").trim();
+
+    await sale.save();
+
+    const populatedSale = await Sale.findById(sale._id)
+      .populate("cashier", "name")
+      .populate("exchangeCashier", "name")
+      .populate("finalCashier", "name")
+      .populate("cancelledBy", "name")
+      .populate({
+        path: "items.product",
+        select: "name price colors barcode fabric",
+      })
+      .populate({
+        path: "exchanges.originalItem.product",
+        select: "name price colors barcode",
+      })
+      .populate({
+        path: "exchanges.exchangedWith.product",
+        select: "name price colors barcode",
+      });
+
+    const fateMsg =
+      prepaidFate === "refunded"
+        ? "مع تسجيل إرجاع العربون للزبون"
+        : "مع الاحتفاظ بمبلغ العربون للمتجر";
+
+    return res.status(200).json({
+      success: true,
+      message: `تم إلغاء حجز الفاتورة وإرجاع القطع للمخزون بنجاح (${fateMsg})`,
+      data: populatedSale,
+    });
+  } catch (error) {
+    console.error("cancelPrepaidSale error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "حدث خطأ أثناء إلغاء فاتورة العربون",
       error: error.message,
     });
   }
@@ -661,6 +798,8 @@ exports.getSaleById = async (req, res) => {
     const sale = await Sale.findById(id)
       .populate("cashier", "name")
       .populate("exchangeCashier", "name")
+      .populate("finalCashier", "name")
+      .populate("cancelledBy", "name")
       .populate({
         path: "items.product",
         select: "name price colors barcode",
@@ -834,6 +973,8 @@ exports.getAllSales = async (req, res) => {
       .sort({ createdAt: -1 })
       .populate("cashier", "name")
       .populate("exchangeCashier", "name")
+      .populate("finalCashier", "name")
+      .populate("cancelledBy", "name")
       .populate("items.product", "name price fabric")
       .lean();
 
@@ -934,6 +1075,13 @@ exports.updateSale = async (req, res) => {
       });
     }
 
+    if (sale.isCancelled) {
+      return res.status(400).json({
+        success: false,
+        message: "لا يمكن تعديل فاتورة عربون ملغاة",
+      });
+    }
+
     const oldItems = sale.items;
     const newItems = items;
 
@@ -998,8 +1146,7 @@ exports.updateSale = async (req, res) => {
       (sum, item) => sum + item.quantity * item.originalPrice,
       0,
     );
-    sale.profit =
-      sale.total - (sale.discountAmount || 0) - sale.originalTotal;
+    sale.profit = sale.total - sale.originalTotal;
 
     // Adjust bonus if totals changed
     const oldBonusAmount = sale.bonusAmount || 0;
@@ -1063,12 +1210,14 @@ exports.deleteSale = async (req, res) => {
       });
     }
 
-    // Increment stock back for all items in the sale
-    const stockUpdates = sale.items.map((item) =>
-      updateProductStock(item.product, item.barcode, item.quantity, true),
-    );
+    // Increment stock back for all items in the sale ONLY if not already returned via prepaid cancellation
+    if (!sale.isCancelled) {
+      const stockUpdates = sale.items.map((item) =>
+        updateProductStock(item.product, item.barcode, item.quantity, true),
+      );
 
-    await Promise.all(stockUpdates);
+      await Promise.all(stockUpdates);
+    }
 
     // Subtract bonus from worker's pending period if applicable
     if (sale.bonusAmount > 0) {
